@@ -1001,6 +1001,8 @@ app.get("/health", (req, res) => {
   });
 });
 
+app.get("/", (req, res) => res.send('voice server up'));
+
 app.get("/online-users", (req, res) => {
   const users = [];
   for (const [uid] of onlineUsers) {
