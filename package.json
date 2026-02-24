@@ -1,0 +1,21 @@
+{
+  "name": "msgx-voice",
+  "version": "1.0.0",
+  "description": "MsgX Voice Call Server with Mediasoup SFU",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.0",
+    "mediasoup": "^3.14.14",
+    "socket.io": "^4.8.3"
+  }
+}
