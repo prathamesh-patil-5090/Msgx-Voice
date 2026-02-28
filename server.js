@@ -46,13 +46,14 @@ let router;
 // userId (number) -> { socketId, socket }
 const onlineUsers = new Map();
 
-// callId -> { callerId, calleeId, callerName, calleeName, conversationId, status, room, createdAt }
+// callId -> { callerId, calleeId, callerName, calleeName, conversationId, status, room, createdAt, isGroup, participants }
 const activeCalls = new Map();
 
 // ─── Stale call cleanup interval (every 30 seconds) ─────────────────────────
 
 const STALE_CALL_TIMEOUT_MS = 60000; // 60 seconds for stuck calls
-const RINGING_TIMEOUT_MS = 45000; // 45 seconds for unanswered calls
+const RINGING_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes — keep ringing even if user is offline
+const OFFLINE_WAIT_MS = 5 * 60 * 1000; // 5 minutes — keep call alive after disconnect
 
 setInterval(() => {
   const now = Date.now();
@@ -68,8 +69,18 @@ setInterval(() => {
       continue;
     }
 
+    // Clean up "waiting" calls (kept alive after disconnect) past the offline wait window
+    if (call.status === "waiting" && age > OFFLINE_WAIT_MS + 10000) {
+      console.log(
+        `🧹 Cleaning expired waiting call ${callId} (age: ${Math.round(age / 1000)}s)`,
+      );
+      cleanupCallById(callId, "offline_wait_expired");
+      continue;
+    }
+
     // Clean up active calls with no transports (media never connected)
-    if (call.status === "active" && age > STALE_CALL_TIMEOUT_MS) {
+    // Give extra time (5 min) in case a user disconnected and is reconnecting
+    if (call.status === "active" && age > OFFLINE_WAIT_MS) {
       const hasAnyTransport = checkCallHasTransports(call);
       if (!hasAnyTransport) {
         console.log(
@@ -104,23 +115,37 @@ function cleanupCallById(callId, reason) {
   const call = activeCalls.get(callId);
   if (!call) return;
 
-  // Notify both parties
-  const callerConn = onlineUsers.get(call.callerId);
-  if (callerConn) {
-    callerConn.socket.emit("call:ended", {
-      callId,
-      endedBy: "server",
-      reason: reason || "cleanup",
-    });
-  }
+  if (call.isGroup) {
+    // Notify all participants in the group call
+    for (const [uid, info] of (call.participants || new Map())) {
+      const conn = onlineUsers.get(uid);
+      if (conn) {
+        conn.socket.emit("call:ended", {
+          callId,
+          endedBy: "server",
+          reason: reason || "cleanup",
+        });
+      }
+    }
+  } else {
+    // Notify both parties (1:1 call)
+    const callerConn = onlineUsers.get(call.callerId);
+    if (callerConn) {
+      callerConn.socket.emit("call:ended", {
+        callId,
+        endedBy: "server",
+        reason: reason || "cleanup",
+      });
+    }
 
-  const calleeConn = onlineUsers.get(call.calleeId);
-  if (calleeConn) {
-    calleeConn.socket.emit("call:ended", {
-      callId,
-      endedBy: "server",
-      reason: reason || "cleanup",
-    });
+    const calleeConn = onlineUsers.get(call.calleeId);
+    if (calleeConn) {
+      calleeConn.socket.emit("call:ended", {
+        callId,
+        endedBy: "server",
+        reason: reason || "cleanup",
+      });
+    }
   }
 
   try {
@@ -132,6 +157,110 @@ function cleanupCallById(callId, reason) {
   console.log(
     `🗑️  Call ${callId} removed from activeCalls (reason: ${reason}). Active calls: ${activeCalls.size}`,
   );
+}
+
+function getActiveParticipantCount(call) {
+  if (!call.isGroup || !call.participants) return 0;
+  let count = 0;
+  for (const info of call.participants.values()) {
+    if (info.status === "active") count++;
+  }
+  return count;
+}
+
+function getActiveParticipantList(call) {
+  if (!call.isGroup || !call.participants) return [];
+  const list = [];
+  for (const [uid, info] of call.participants) {
+    if (info.status === "active") {
+      list.push({ userId: uid, name: info.name, status: info.status });
+    }
+  }
+  return list;
+}
+
+/**
+ * When a user comes online, deliver any pending calls they haven't answered yet.
+ * This covers:
+ *   1. 1:1 calls where the callee was offline when the call was initiated
+ *   2. 1:1 calls where either party disconnected during ringing/active
+ *   3. Group calls where the user was offline or disconnected
+ */
+function deliverPendingCallsToUser(userId, socket) {
+  for (const [callId, call] of activeCalls.entries()) {
+    const age = Date.now() - call.createdAt;
+    if (age > RINGING_TIMEOUT_MS) continue; // too old, don't bother
+
+    if (call.isGroup) {
+      // Group call: check if this user is a participant with ringing/offline/disconnected status
+      if (!call.participants.has(userId)) continue;
+      const info = call.participants.get(userId);
+
+      if (
+        info.status === "ringing" ||
+        info.status === "offline" ||
+        info.status === "disconnected"
+      ) {
+        info.status = "ringing"; // reset to ringing
+        console.log(
+          `📲 Delivering pending group call ${callId} to user ${userId} (was ${info.status})`,
+        );
+        socket.emit("call:incoming", {
+          callId,
+          callerId: call.callerId,
+          callerName: call.callerName,
+          conversationId: call.conversationId,
+          isGroup: true,
+          isVideoCall: !!call.isVideoCall,
+          groupName: call.groupName,
+          participantCount: call.participants.size,
+        });
+      }
+    } else {
+      // 1:1 call
+      if (call.calleeId === userId && call.status === "ringing") {
+        // Callee just came online for a ringing call
+        console.log(
+          `📲 Delivering pending 1:1 call ${callId} to callee ${userId}`,
+        );
+        socket.emit("call:incoming", {
+          callId,
+          callerId: call.callerId,
+          callerName: call.callerName,
+          conversationId: call.conversationId,
+          isVideoCall: !!call.isVideoCall,
+        });
+      } else if (
+        (call.callerId === userId || call.calleeId === userId) &&
+        call.status === "waiting"
+      ) {
+        // A user reconnected to a call that was kept alive after their disconnect
+        call.status = "active";
+        console.log(
+          `📲 User ${userId} reconnected to waiting call ${callId} — resuming`,
+        );
+        // Notify the other party that this user is back
+        const otherUserId =
+          call.callerId === userId ? call.calleeId : call.callerId;
+        const otherConn = onlineUsers.get(otherUserId);
+        if (otherConn) {
+          otherConn.socket.emit("call:peerReconnected", {
+            callId,
+            userId,
+          });
+        }
+        // Tell the reconnected user to rejoin the call
+        socket.emit("call:rejoin", {
+          callId,
+          status: "active",
+          remoteUserId: otherUserId,
+          isCaller: call.callerId === userId,
+          conversationId: call.conversationId,
+          isVideoCall: !!call.isVideoCall,
+        });
+      }
+    }
+  }
 }
 
 // ─── Mediasoup Settings ──────────────────────────────────────────────────────
@@ -151,6 +280,14 @@ const mediasoupSettings = {
         clockRate: 48000,
         channels: 2,
       },
+      {
+        kind: "video",
+        mimeType: "video/VP8",
+        clockRate: 90000,
+        parameters: {
+          "x-google-start-bitrate": 1000,
+        },
+      },
     ],
   },
   webRtcTransport: {
@@ -163,7 +300,7 @@ const mediasoupSettings = {
     enableUdp: true,
     enableTcp: true,
     preferUdp: true,
-    initialAvailableOutgoingBitrate: 800000,
+    initialAvailableOutgoingBitrate: 1500000,
   },
 };
 
@@ -174,7 +311,8 @@ class PeerMedia {
     this.userId = userId;
     this.producerTransport = null;
     this.consumerTransport = null;
-    this.producer = null;
+    this.producer = null; // audio producer
+    this.videoProducer = null; // video producer
     this.consumers = [];
   }
 
@@ -185,6 +323,13 @@ class PeerMedia {
       /* ignore */
     }
     this.producer = null;
+
+    try {
+      if (this.videoProducer) this.videoProducer.close();
+    } catch (e) {
+      /* ignore */
+    }
+    this.videoProducer = null;
 
     for (const c of this.consumers) {
       try {
@@ -262,11 +407,21 @@ function getUserIdFromSocket(socket) {
 
 function findCallByUserId(userId) {
   for (const [callId, call] of activeCalls.entries()) {
-    if (
-      (call.callerId === userId || call.calleeId === userId) &&
-      (call.status === "ringing" || call.status === "active")
-    ) {
-      return { callId, call };
+    if (call.isGroup) {
+      if (
+        call.participants &&
+        call.participants.has(userId) &&
+        (call.status === "ringing" || call.status === "active")
+      ) {
+        return { callId, call };
+      }
+    } else {
+      if (
+        (call.callerId === userId || call.calleeId === userId) &&
+        (call.status === "ringing" || call.status === "active")
+      ) {
+        return { callId, call };
+      }
     }
   }
   return null;
@@ -275,8 +430,14 @@ function findCallByUserId(userId) {
 function findAllCallsByUserId(userId) {
   const results = [];
   for (const [callId, call] of activeCalls.entries()) {
-    if (call.callerId === userId || call.calleeId === userId) {
-      results.push({ callId, call });
+    if (call.isGroup) {
+      if (call.participants && call.participants.has(userId)) {
+        results.push({ callId, call });
+      }
+    } else {
+      if (call.callerId === userId || call.calleeId === userId) {
+        results.push({ callId, call });
+      }
     }
   }
   return results;
@@ -378,6 +539,9 @@ io.on("connection", (socket) => {
     console.log(
       `👤 User ${userId} connected (socket: ${socket.id}). Online: ${onlineUsers.size}`,
     );
+
+    // ── Deliver any pending/ringing calls to this user ───────────────
+    deliverPendingCallsToUser(userId, socket);
   }
 
   // ── Health check ─────────────────────────────────────────────────────
@@ -425,7 +589,7 @@ io.on("connection", (socket) => {
 
   socket.on("call:initiate", (data, callback) => {
     const callerId = userId;
-    const { calleeId, callerName, conversationId } = data;
+    const { calleeId, callerName, conversationId, isVideoCall } = data;
 
     if (!callerId) {
       return callback && callback({ error: "Not authenticated" });
@@ -480,6 +644,7 @@ io.on("connection", (socket) => {
       callerName: callerName || `User ${callerId}`,
       conversationId: conversationId || null,
       status: "ringing",
+      isVideoCall: !!isVideoCall,
       room: callRoom,
       createdAt: Date.now(),
     };
@@ -487,10 +652,10 @@ io.on("connection", (socket) => {
     activeCalls.set(callId, callData);
 
     console.log(
-      `📞 Call initiated: ${callId} | ${callerId} -> ${calleeId} | Active calls: ${activeCalls.size}`,
+      `📞 ${isVideoCall ? "Video" : "Voice"} call initiated: ${callId} | ${callerId} -> ${calleeId} | Active calls: ${activeCalls.size}`,
     );
 
-    // Notify callee
+    // Notify callee (or keep call alive if offline)
     const calleeConnection = onlineUsers.get(calleeId);
     if (calleeConnection) {
       calleeConnection.socket.emit("call:incoming", {
@@ -498,12 +663,13 @@ io.on("connection", (socket) => {
         callerId,
         callerName: callData.callerName,
         conversationId: callData.conversationId,
+        isVideoCall: callData.isVideoCall,
       });
     } else {
-      // Callee is offline
-      activeCalls.delete(callId);
-      callRoom.close();
-      return callback && callback({ error: "User is offline" });
+      // Callee is offline — keep the call alive so they can join within 5 minutes
+      console.log(
+        `📞 Callee ${calleeId} is offline — keeping call ${callId} alive for up to 5 min`,
+      );
     }
 
     // Auto-timeout ringing after 45 seconds
@@ -580,6 +746,56 @@ io.on("connection", (socket) => {
       return callback && callback({ error: "Call not found" });
     }
 
+    if (call.isGroup) {
+      // Group call: mark this participant as declined
+      if (!call.participants.has(userId)) {
+        return callback && callback({ error: "Not part of this group call" });
+      }
+
+      const participantInfo = call.participants.get(userId);
+      participantInfo.status = "declined";
+
+      console.log(`❌ User ${userId} declined group call ${callId}`);
+
+      // Notify caller that this person declined
+      const callerConn = onlineUsers.get(call.callerId);
+      if (callerConn) {
+        callerConn.socket.emit("call:participantDeclined", {
+          callId,
+          userId,
+        });
+      }
+
+      // Check if ALL callees have declined or are offline — if so, end the call
+      let anyPending = false;
+      for (const [uid, info] of call.participants) {
+        if (uid !== call.callerId && (info.status === "ringing" || info.status === "active")) {
+          anyPending = true;
+          break;
+        }
+      }
+
+      if (!anyPending) {
+        // Everyone declined/offline — end the group call
+        const callerEnd = onlineUsers.get(call.callerId);
+        if (callerEnd) {
+          callerEnd.socket.emit("call:ended", {
+            callId,
+            endedBy: "server",
+            reason: "all_declined",
+          });
+        }
+        call.room.close();
+        activeCalls.delete(callId);
+        console.log(
+          `🗑️  Group call ${callId} ended (all declined). Active calls: ${activeCalls.size}`,
+        );
+      }
+
+      return callback && callback({ status: "rejected" });
+    }
+
+    // 1:1 call
     if (call.calleeId !== userId) {
       return (
         callback && callback({ error: "Not authorized to reject this call" })
@@ -603,6 +819,300 @@ io.on("connection", (socket) => {
     callback && callback({ status: "rejected" });
   });
 
+  // ── Initiate Group Call ──────────────────────────────────────────
+
+  socket.on("call:initiateGroup", (data, callback) => {
+    const callerId = userId;
+    const { participantIds, callerName, conversationId, groupName, isVideoCall } = data;
+
+    if (!callerId) {
+      return callback && callback({ error: "Not authenticated" });
+    }
+
+    if (
+      !participantIds ||
+      !Array.isArray(participantIds) ||
+      participantIds.length === 0
+    ) {
+      return callback && callback({ error: "No participants specified" });
+    }
+
+    // Filter out caller from participant list
+    const calleeIds = participantIds.filter((id) => id !== callerId);
+    if (calleeIds.length === 0) {
+      return callback && callback({ error: "No other participants" });
+    }
+
+    // Check if caller is already in a call
+    const existingCall = findCallByUserId(callerId);
+    if (existingCall) {
+      const age = Date.now() - existingCall.call.createdAt;
+      const hasTransports = checkCallHasTransports(existingCall.call);
+      if (age > 30000 && !hasTransports) {
+        cleanupCallById(existingCall.callId, "auto_cleanup_before_group_call");
+      } else {
+        return callback && callback({ error: "You are already in a call" });
+      }
+    }
+
+    // Check if there's already an active group call for this conversation
+    if (conversationId) {
+      for (const [existingCallId, existingCallData] of activeCalls.entries()) {
+        if (
+          existingCallData.isGroup &&
+          existingCallData.conversationId === conversationId &&
+          (existingCallData.status === "active" ||
+            existingCallData.status === "ringing")
+        ) {
+          // There's already a group call for this conversation — tell caller to join that instead
+          return (
+            callback &&
+            callback({
+              error: "Group call already in progress",
+              existingCallId,
+            })
+          );
+        }
+      }
+    }
+
+    const callId = generateCallId();
+    const callRoom = new CallRoom(callId);
+
+    // participants map: userId -> { status: 'ringing'|'active'|'declined', name }
+    const participants = new Map();
+    participants.set(callerId, {
+      status: "active",
+      name: callerName || `User ${callerId}`,
+    });
+
+    for (const cid of calleeIds) {
+      participants.set(cid, { status: "ringing", name: `User ${cid}` });
+    }
+
+    const callData = {
+      callerId,
+      calleeId: null, // not used for group calls
+      callerName: callerName || `User ${callerId}`,
+      conversationId: conversationId || null,
+      groupName: groupName || null,
+      status: "ringing",
+      isGroup: true,
+      isVideoCall: !!isVideoCall,
+      participants,
+      room: callRoom,
+      createdAt: Date.now(),
+    };
+
+    activeCalls.set(callId, callData);
+
+    // Add caller to the room immediately
+    callRoom.addPeer(callerId);
+
+    console.log(
+      `📞 Group call initiated: ${callId} | by ${callerId} | ${calleeIds.length} callees | Active calls: ${activeCalls.size}`,
+    );
+
+    // Notify all callees
+    let atLeastOneOnline = false;
+    for (const calleeId of calleeIds) {
+      const calleeConn = onlineUsers.get(calleeId);
+      if (calleeConn) {
+        atLeastOneOnline = true;
+        calleeConn.socket.emit("call:incoming", {
+          callId,
+          callerId,
+          callerName: callData.callerName,
+          conversationId: callData.conversationId,
+          isGroup: true,
+          isVideoCall: callData.isVideoCall,
+          groupName: callData.groupName,
+          participantCount: calleeIds.length + 1,
+        });
+      } else {
+        participants.get(calleeId).status = "offline";
+      }
+    }
+
+    if (!atLeastOneOnline) {
+      // No one is online now, but keep the call alive — they may come online within 5 min
+      console.log(
+        `📞 No group callees online — keeping call ${callId} alive for up to 5 min`,
+      );
+    }
+
+    // Set call to active immediately for the caller (they're already in)
+    callData.status = "active";
+
+    // Auto-timeout unanswered group call after 45 seconds
+    setTimeout(() => {
+      const call = activeCalls.get(callId);
+      if (!call || !call.isGroup) return;
+
+      // Check if anyone besides the caller has joined
+      let anyoneJoined = false;
+      for (const [uid, info] of call.participants) {
+        if (uid !== call.callerId && info.status === "active") {
+          anyoneJoined = true;
+          break;
+        }
+      }
+
+      if (!anyoneJoined) {
+        console.log(`⏰ Group call ${callId} timed out (no one joined)`);
+
+        for (const [uid] of call.participants) {
+          const conn = onlineUsers.get(uid);
+          if (conn) {
+            conn.socket.emit("call:timeout", { callId });
+          }
+        }
+
+        call.room.close();
+        activeCalls.delete(callId);
+        console.log(
+          `🗑️  Timed out group call ${callId} removed. Active calls: ${activeCalls.size}`,
+        );
+      }
+    }, RINGING_TIMEOUT_MS);
+
+    callback &&
+      callback({
+        callId,
+        status: "active",
+        participants: Array.from(participants.entries()).map(
+          ([uid, info]) => ({
+            userId: uid,
+            status: info.status,
+            name: info.name,
+          }),
+        ),
+      });
+  });
+
+  // ── Join Group Call (callee accepts a group call) ────────────────
+
+  socket.on("call:joinGroup", (data, callback) => {
+    const { callId } = data;
+    const call = activeCalls.get(callId);
+
+    if (!call || !call.isGroup) {
+      return callback && callback({ error: "Group call not found" });
+    }
+
+    if (!call.participants.has(userId)) {
+      return (
+        callback &&
+        callback({ error: "Not invited to this group call" })
+      );
+    }
+
+    const participantInfo = call.participants.get(userId);
+    if (participantInfo.status === "active") {
+      return callback && callback({ error: "Already in this call" });
+    }
+
+    participantInfo.status = "active";
+    call.room.addPeer(userId);
+
+    console.log(
+      `✅ User ${userId} joined group call ${callId}`,
+    );
+
+    // Notify all other active participants
+    for (const [uid, info] of call.participants) {
+      if (uid !== userId && info.status === "active") {
+        const conn = onlineUsers.get(uid);
+        if (conn) {
+          conn.socket.emit("call:participantJoined", {
+            callId,
+            userId,
+            userName: participantInfo.name,
+            participantCount: getActiveParticipantCount(call),
+          });
+        }
+      }
+    }
+
+    callback &&
+      callback({
+        status: "joined",
+        participants: getActiveParticipantList(call),
+      });
+  });
+
+  // ── Leave Group Call (without ending for others) ─────────────────
+
+  socket.on("call:leaveGroup", (data, callback) => {
+    const { callId } = data;
+    const call = activeCalls.get(callId);
+
+    if (!call || !call.isGroup) {
+      return callback && callback({ error: "Group call not found" });
+    }
+
+    if (!call.participants.has(userId)) {
+      return callback && callback({ status: "left" });
+    }
+
+    const participantInfo = call.participants.get(userId);
+    participantInfo.status = "left";
+
+    // Close peer media
+    const peer = call.room.getPeer(userId);
+    if (peer) {
+      peer.close();
+      call.room.peers.delete(userId);
+    }
+
+    console.log(`📴 User ${userId} left group call ${callId}`);
+
+    // Notify remaining active participants
+    for (const [uid, info] of call.participants) {
+      if (uid !== userId && info.status === "active") {
+        const conn = onlineUsers.get(uid);
+        if (conn) {
+          conn.socket.emit("call:participantLeft", {
+            callId,
+            userId,
+            participantCount: getActiveParticipantCount(call),
+          });
+        }
+      }
+    }
+
+    // If no active participants left, clean up the call
+    const activeCount = getActiveParticipantCount(call);
+    if (activeCount === 0) {
+      console.log(
+        `🗑️  Group call ${callId} has no active participants, cleaning up`,
+      );
+      call.room.close();
+      activeCalls.delete(callId);
+    } else if (activeCount === 1) {
+      // Only one person left — notify them the call effectively ended
+      for (const [uid, info] of call.participants) {
+        if (info.status === "active") {
+          const conn = onlineUsers.get(uid);
+          if (conn) {
+            conn.socket.emit("call:ended", {
+              callId,
+              endedBy: userId,
+              reason: "last_participant",
+            });
+          }
+        }
+      }
+      call.room.close();
+      activeCalls.delete(callId);
+      console.log(
+        `🗑️  Group call ${callId} ended (only 1 participant left). Active calls: ${activeCalls.size}`,
+      );
+    }
+
+    callback && callback({ status: "left" });
+  });
+
   // ── End Call ──────────────────────────────────────────────────────
 
   socket.on("call:end", (data, callback) => {
@@ -615,6 +1125,82 @@ io.on("connection", (socket) => {
       return callback && callback({ status: "ended" });
     }
 
+    if (call.isGroup) {
+      // For group calls, "end" from the caller kills the whole call
+      // Other participants should use "call:leaveGroup"
+      if (call.callerId === userId) {
+        console.log(`📴 Group call ${callId} ended by initiator ${userId}`);
+
+        for (const [uid, info] of call.participants) {
+          if (uid !== userId && info.status === "active") {
+            const conn = onlineUsers.get(uid);
+            if (conn) {
+              conn.socket.emit("call:ended", {
+                callId,
+                endedBy: userId,
+                reason: "initiator_ended",
+              });
+            }
+          }
+        }
+
+        call.room.close();
+        activeCalls.delete(callId);
+        console.log(
+          `🗑️  Group call ${callId} ended. Active calls: ${activeCalls.size}`,
+        );
+      } else {
+        // Non-initiator: treat as leave
+        const participantInfo = call.participants.get(userId);
+        if (participantInfo) {
+          participantInfo.status = "left";
+
+          const peer = call.room.getPeer(userId);
+          if (peer) {
+            peer.close();
+            call.room.peers.delete(userId);
+          }
+
+          for (const [uid, info] of call.participants) {
+            if (uid !== userId && info.status === "active") {
+              const conn = onlineUsers.get(uid);
+              if (conn) {
+                conn.socket.emit("call:participantLeft", {
+                  callId,
+                  userId,
+                  participantCount: getActiveParticipantCount(call),
+                });
+              }
+            }
+          }
+
+          const activeCount = getActiveParticipantCount(call);
+          if (activeCount <= 1) {
+            for (const [uid, info] of call.participants) {
+              if (info.status === "active") {
+                const conn = onlineUsers.get(uid);
+                if (conn) {
+                  conn.socket.emit("call:ended", {
+                    callId,
+                    endedBy: userId,
+                    reason: "last_participant",
+                  });
+                }
+              }
+            }
+            call.room.close();
+            activeCalls.delete(callId);
+            console.log(
+              `🗑️  Group call ${callId} ended (last participant left). Active calls: ${activeCalls.size}`,
+            );
+          }
+        }
+      }
+
+      return callback && callback({ status: "ended" });
+    }
+
+    // 1:1 call
     if (call.callerId !== userId && call.calleeId !== userId) {
       return callback && callback({ error: "Not part of this call" });
     }
@@ -744,7 +1330,7 @@ io.on("connection", (socket) => {
     }
   });
 
-  // ── Produce (send audio) ─────────────────────────────────────────────
+  // ── Produce (send audio or video) ──────────────────────────────────
 
   socket.on("produce", async (data, callback) => {
     try {
@@ -764,14 +1350,27 @@ io.on("connection", (socket) => {
         return callback({ error: "No producer transport" });
       }
 
-      // Close existing producer if any (prevents stale producers)
-      if (peer.producer) {
-        try {
-          peer.producer.close();
-        } catch (e) {
-          /* ignore */
+      const isVideo = kind === "video";
+
+      // Close existing producer of same kind if any (prevents stale producers)
+      if (isVideo) {
+        if (peer.videoProducer) {
+          try {
+            peer.videoProducer.close();
+          } catch (e) {
+            /* ignore */
+          }
+          peer.videoProducer = null;
         }
-        peer.producer = null;
+      } else {
+        if (peer.producer) {
+          try {
+            peer.producer.close();
+          } catch (e) {
+            /* ignore */
+          }
+          peer.producer = null;
+        }
       }
 
       const producer = await peer.producerTransport.produce({
@@ -779,30 +1378,57 @@ io.on("connection", (socket) => {
         rtpParameters,
       });
 
-      peer.producer = producer;
+      if (isVideo) {
+        peer.videoProducer = producer;
+      } else {
+        peer.producer = producer;
+      }
 
       producer.on("transportclose", () => {
         console.log(
-          `🎤 Producer transport closed for user ${userId} in call ${callId}`,
+          `${isVideo ? "📹" : "🎤"} Producer transport closed for user ${userId} in call ${callId}`,
         );
         producer.close();
-        peer.producer = null;
+        if (isVideo) {
+          peer.videoProducer = null;
+        } else {
+          peer.producer = null;
+        }
       });
 
       console.log(
-        `🎤 User ${userId} producing ${kind} in call ${callId} (producer: ${producer.id})`,
+        `${isVideo ? "📹" : "🎤"} User ${userId} producing ${kind} in call ${callId} (producer: ${producer.id})`,
       );
 
-      // Notify the other peer so they can consume
-      const otherUserId =
-        call.callerId === userId ? call.calleeId : call.callerId;
-      const otherConn = onlineUsers.get(otherUserId);
-      if (otherConn) {
-        otherConn.socket.emit("call:newProducer", {
-          callId,
-          producerId: producer.id,
-          producerUserId: userId,
-        });
+      // Notify other peer(s) so they can consume
+      if (call.isGroup) {
+        // Group call: notify ALL other active participants
+        for (const [uid, info] of call.participants) {
+          if (uid !== userId && info.status === "active") {
+            const conn = onlineUsers.get(uid);
+            if (conn) {
+              conn.socket.emit("call:newProducer", {
+                callId,
+                producerId: producer.id,
+                producerUserId: userId,
+                kind,
+              });
+            }
+          }
+        }
+      } else {
+        // 1:1 call: notify the other user
+        const otherUserId =
+          call.callerId === userId ? call.calleeId : call.callerId;
+        const otherConn = onlineUsers.get(otherUserId);
+        if (otherConn) {
+          otherConn.socket.emit("call:newProducer", {
+            callId,
+            producerId: producer.id,
+            producerUserId: userId,
+            kind,
+          });
+        }
       }
 
       callback({ id: producer.id });
@@ -930,16 +1556,128 @@ io.on("connection", (socket) => {
       );
     }
 
+    if (call.isGroup) {
+      // Notify all other active participants
+      for (const [uid, info] of call.participants) {
+        if (uid !== userId && info.status === "active") {
+          const conn = onlineUsers.get(uid);
+          if (conn) {
+            conn.socket.emit("call:peerMuteChanged", {
+              callId,
+              userId,
+              isMuted,
+            });
+          }
+        }
+      }
+    } else {
+      // Notify other user (1:1)
+      const otherUserId =
+        call.callerId === userId ? call.calleeId : call.callerId;
+      const otherConn = onlineUsers.get(otherUserId);
+      if (otherConn) {
+        otherConn.socket.emit("call:peerMuteChanged", {
+          callId,
+          userId,
+          isMuted,
+        });
+      }
+    }
+  });
+
+  // ── Upgrade to Video (1:1 only) ─────────────────────────────────────
+
+  socket.on("call:upgradeToVideo", (data, callback) => {
+    const { callId } = data;
+    const call = activeCalls.get(callId);
+
+    if (!call) return callback && callback({ error: "Call not found" });
+    if (call.isGroup) return callback && callback({ error: "Cannot upgrade group calls to video" });
+    if (call.status !== "active") return callback && callback({ error: "Call not active" });
+
+    call.isVideoCall = true;
+    console.log(`📹 Call ${callId} upgraded to video by user ${userId}`);
+
     // Notify other user
-    const otherUserId =
-      call.callerId === userId ? call.calleeId : call.callerId;
+    const otherUserId = call.callerId === userId ? call.calleeId : call.callerId;
     const otherConn = onlineUsers.get(otherUserId);
     if (otherConn) {
-      otherConn.socket.emit("call:peerMuteChanged", {
-        callId,
-        userId,
-        isMuted,
-      });
+      otherConn.socket.emit("call:upgradedToVideo", { callId, byUserId: userId });
+    }
+
+    callback && callback({ status: "ok" });
+  });
+
+  // ── Toggle Camera (pause/resume video producer) ─────────────────────
+
+  socket.on("call:toggleCamera", (data) => {
+    const { callId, isCameraOn } = data;
+    const call = activeCalls.get(callId);
+    if (!call) return;
+
+    const peer = call.room.getPeer(userId);
+    if (peer && peer.videoProducer) {
+      if (!isCameraOn) {
+        peer.videoProducer.pause();
+      } else {
+        peer.videoProducer.resume();
+      }
+      console.log(
+        `📹 User ${userId} camera ${isCameraOn ? "on" : "off"} in call ${callId}`,
+      );
+    }
+
+    // Notify the other side(s)
+    if (call.isGroup) {
+      for (const [uid, info] of call.participants) {
+        if (uid !== userId && info.status === "active") {
+          const conn = onlineUsers.get(uid);
+          if (conn) {
+            conn.socket.emit("call:peerCameraChanged", { callId, userId, isCameraOn });
+          }
+        }
+      }
+    } else {
+      const otherUserId = call.callerId === userId ? call.calleeId : call.callerId;
+      const otherConn = onlineUsers.get(otherUserId);
+      if (otherConn) {
+        otherConn.socket.emit("call:peerCameraChanged", { callId, userId, isCameraOn });
+      }
+    }
+  });
+
+  // ── Close Video Producer (turn off camera completely) ───────────────
+
+  socket.on("call:closeVideoProducer", (data) => {
+    const { callId } = data;
+    const call = activeCalls.get(callId);
+    if (!call) return;
+
+    const peer = call.room.getPeer(userId);
+    if (peer && peer.videoProducer) {
+      try {
+        peer.videoProducer.close();
+      } catch (e) { /* ignore */ }
+      peer.videoProducer = null;
+      console.log(`📹 User ${userId} closed video producer in call ${callId}`);
+    }
+
+    // Notify the other side(s) that camera is off
+    if (call.isGroup) {
+      for (const [uid, info] of call.participants) {
+        if (uid !== userId && info.status === "active") {
+          const conn = onlineUsers.get(uid);
+          if (conn) {
+            conn.socket.emit("call:peerCameraChanged", { callId, userId, isCameraOn: false });
+          }
+        }
+      }
+    } else {
+      const otherUserId = call.callerId === userId ? call.calleeId : call.callerId;
+      const otherConn = onlineUsers.get(otherUserId);
+      if (otherConn) {
+        otherConn.socket.emit("call:peerCameraChanged", { callId, userId, isCameraOn: false });
+      }
     }
   });
 
@@ -957,30 +1695,105 @@ io.on("connection", (socket) => {
         onlineUsers.delete(userId);
       }
 
-      // End any active/ringing calls for this user
+      // Handle calls for this user — keep them alive for up to 5 min
       const userCalls = findAllCallsByUserId(userId);
       for (const { callId, call } of userCalls) {
-        if (call.status === "ringing" || call.status === "active") {
+        if (call.status === "ringing" || call.status === "active" || call.status === "waiting") {
           console.log(
-            `📴 Auto-ending call ${callId} due to user ${userId} disconnect`,
+            `📴 User ${userId} disconnected from call ${callId} (status: ${call.status}) — keeping alive for reconnection`,
           );
 
-          const otherUserId =
-            call.callerId === userId ? call.calleeId : call.callerId;
-          const otherConn = onlineUsers.get(otherUserId);
-          if (otherConn) {
-            otherConn.socket.emit("call:ended", {
-              callId,
-              endedBy: userId,
-              reason: "disconnect",
-            });
+          if (call.isGroup) {
+            // Mark the user as disconnected in the group call
+            const participantInfo = call.participants.get(userId);
+            if (participantInfo) {
+              participantInfo.status = "disconnected";
+            }
+
+            // Close their peer media (but keep the room alive)
+            const peer = call.room.getPeer(userId);
+            if (peer) {
+              peer.close();
+              call.room.peers.delete(userId);
+            }
+
+            // Notify remaining active participants
+            for (const [uid, info] of call.participants) {
+              if (uid !== userId && info.status === "active") {
+                const conn = onlineUsers.get(uid);
+                if (conn) {
+                  conn.socket.emit("call:participantLeft", {
+                    callId,
+                    userId,
+                    participantCount: getActiveParticipantCount(call),
+                    reason: "disconnect",
+                  });
+                }
+              }
+            }
+
+            // If NO active participants left, keep call alive for 5 min (instead of deleting)
+            const activeCount = getActiveParticipantCount(call);
+            if (activeCount === 0) {
+              console.log(
+                `⏳ Group call ${callId}: no active participants — waiting up to 5 min for reconnection`,
+              );
+              // Stale cleanup interval will handle the timeout
+            } else if (activeCount === 1) {
+              // Only 1 person left — notify them the others disconnected but call is still alive
+              for (const [uid, info] of call.participants) {
+                if (info.status === "active") {
+                  const conn = onlineUsers.get(uid);
+                  if (conn) {
+                    conn.socket.emit("call:waitingForPeers", {
+                      callId,
+                      message: "Other participants disconnected. Waiting for them to reconnect...",
+                      timeoutMs: OFFLINE_WAIT_MS,
+                    });
+                  }
+                }
+              }
+            }
+          } else {
+            // 1:1 call — keep alive for 5 min so the other user can reconnect
+            const wasActive = call.status === "active";
+            call.status = "waiting";
+
+            // Close this user's peer media but keep room alive
+            const peer = call.room.getPeer(userId);
+            if (peer) {
+              peer.close();
+              call.room.peers.delete(userId);
+            }
+
+            const otherUserId =
+              call.callerId === userId ? call.calleeId : call.callerId;
+            const otherConn = onlineUsers.get(otherUserId);
+
+            if (wasActive && otherConn) {
+              // Notify the other user that their peer disconnected but the call is kept alive
+              otherConn.socket.emit("call:peerDisconnected", {
+                callId,
+                userId,
+                timeoutMs: OFFLINE_WAIT_MS,
+              });
+            }
+
+            console.log(
+              `⏳ 1:1 call ${callId} set to 'waiting' — alive for up to 5 min`,
+            );
+
+            // Set a 5-minute timeout to clean up if no one reconnects
+            setTimeout(() => {
+              const c = activeCalls.get(callId);
+              if (c && c.status === "waiting") {
+                console.log(
+                  `⏰ Waiting call ${callId} expired after 5 min — cleaning up`,
+                );
+                cleanupCallById(callId, "offline_wait_expired");
+              }
+            }, OFFLINE_WAIT_MS);
           }
-
-          call.room.close();
-          activeCalls.delete(callId);
-          console.log(
-            `🗑️  Disconnected call ${callId} removed. Active calls: ${activeCalls.size}`,
-          );
         }
       }
     }
@@ -1018,6 +1831,8 @@ app.get("/active-calls", (req, res) => {
       callId,
       callerId: call.callerId,
       calleeId: call.calleeId,
+      isGroup: !!call.isGroup,
+      participantCount: call.isGroup ? getActiveParticipantCount(call) : 2,
       status: call.status,
       createdAt: call.createdAt,
       age: Math.round((Date.now() - call.createdAt) / 1000) + "s",
