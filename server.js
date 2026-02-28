@@ -495,8 +495,8 @@ io.use((socket, next) => {
   // Extract user info from token query param
   const token = socket.handshake.query.token || socket.handshake.auth.token;
   if (!token) {
-    console.log("No token provided, allowing anonymous connection");
-    return next();
+    console.log("No token provided, rejecting connection");
+    return next(new Error("Authentication required"));
   }
 
   const payload = decodeJwtPayload(token);
@@ -1434,6 +1434,51 @@ io.on("connection", (socket) => {
       callback({ id: producer.id });
     } catch (error) {
       console.error("produce error:", error);
+      callback({ error: error.message });
+    }
+  });
+
+  // ── Get existing producers (for race-condition recovery) ─────────────
+
+  socket.on("getExistingProducers", (data, callback) => {
+    try {
+      const { callId } = data;
+      const call = activeCalls.get(callId);
+
+      if (!call) {
+        return callback({ error: "Call not found" });
+      }
+
+      const producers = [];
+
+      // Iterate over CallRoom peers (works for both 1:1 and group calls)
+      if (call.room && call.room.peers) {
+        for (const [uid, peer] of call.room.peers) {
+          if (uid === userId) continue; // skip self
+
+          if (peer.producer && !peer.producer.closed) {
+            producers.push({
+              producerId: peer.producer.id,
+              producerUserId: uid,
+              kind: peer.producer.kind || "audio",
+            });
+          }
+          if (peer.videoProducer && !peer.videoProducer.closed) {
+            producers.push({
+              producerId: peer.videoProducer.id,
+              producerUserId: uid,
+              kind: "video",
+            });
+          }
+        }
+      }
+
+      console.log(
+        `📋 User ${userId} requested existing producers for call ${callId}: ${producers.length} found`,
+      );
+      callback({ producers });
+    } catch (error) {
+      console.error("getExistingProducers error:", error);
       callback({ error: error.message });
     }
   });
